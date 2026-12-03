@@ -15,13 +15,20 @@ PI_KEY = "SHA256:dAcXH2+ROWLkrjy/4FWcblc7zwxDLwfrI1IewuT/nCk"
 RECEIVER = "/usr/bin/python3 -B /home/pi/lab-status-display/paladin_shutter.py"
 MAX_QUEUED_AGE = 2
 SSH_TIMEOUT = 5
+RETRY_INITIAL = 2
+RETRY_MAX = 30
+HEARTBEAT_SECONDS = 5
+
+
+class PiHostKeyMismatch(paramiko.SSHException):
+    pass
 
 
 class PiHostKey(paramiko.MissingHostKeyPolicy):
     def missing_host_key(self, _client, _hostname, key):
         digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
         if not hmac.compare_digest(f"SHA256:{digest}", PI_KEY):
-            raise paramiko.SSHException("The SSH host key does not match welcome-pi.")
+            raise PiHostKeyMismatch("The SSH host key does not match welcome-pi.")
 
 
 def ed25519_transport(*args, **kwargs):
@@ -79,34 +86,56 @@ class DoorSession:
         self.pending = Queue(maxsize=1)
 
     def run(self, host, port, user, password, events):
+        retry_delay = RETRY_INITIAL
         try:
-            with paramiko.SSHClient() as client:
-                client.set_missing_host_key_policy(PiHostKey())
-                client.connect(
-                    host, port=port, username=user, password=password,
-                    allow_agent=False, look_for_keys=False, timeout=SSH_TIMEOUT,
-                    banner_timeout=SSH_TIMEOUT, auth_timeout=SSH_TIMEOUT,
-                    transport_factory=ed25519_transport,
-                )
-                del password
-                if self.stop.is_set():
+            while not self.stop.is_set():
+                try:
+                    with paramiko.SSHClient() as client:
+                        client.set_missing_host_key_policy(PiHostKey())
+                        client.connect(
+                            host, port=port, username=user, password=password,
+                            allow_agent=False, look_for_keys=False, timeout=SSH_TIMEOUT,
+                            banner_timeout=SSH_TIMEOUT, auth_timeout=SSH_TIMEOUT,
+                            transport_factory=ed25519_transport,
+                        )
+                        if self.stop.is_set():
+                            return
+                        self.send(client, "probe")
+                        retry_delay = RETRY_INITIAL
+                        events.put((self, "connected", f"Connected to {host} · automatic reconnect enabled"))
+                        transport = client.get_transport()
+                        transport.set_keepalive(HEARTBEAT_SECONDS)
+                        last_sent = time.monotonic()
+                        while not self.stop.is_set():
+                            if not transport.is_active():
+                                raise ConnectionError("The Pi closed the SSH connection.")
+                            try:
+                                sampled, reading = self.pending.get(timeout=0.25)
+                            except Empty:
+                                if time.monotonic() - last_sent >= HEARTBEAT_SECONDS:
+                                    self.send(client, "probe")
+                                    last_sent = time.monotonic()
+                                continue
+                            if not self.stop.is_set():
+                                self.send(client, reading, sampled_at=sampled)
+                                last_sent = time.monotonic()
+                except paramiko.AuthenticationException:
+                    events.put((self, "closed", "SSH sign-in failed. Check the Pi username and password."))
                     return
-                self.send(client, "probe")
-                events.put((self, "connected", f"Connected to {host}"))
-                transport = client.get_transport()
-                while not self.stop.is_set():
-                    if not transport.is_active():
-                        raise ConnectionError("The Pi closed the SSH connection.")
-                    try:
-                        sampled, reading = self.pending.get(timeout=0.25)
-                    except Empty:
-                        continue
-                    if not self.stop.is_set():
-                        self.send(client, reading, sampled_at=sampled)
-        except paramiko.AuthenticationException:
-            events.put((self, "closed", "SSH sign-in failed. Check the Pi username and password."))
-        except (OSError, EOFError, paramiko.SSHException, ValueError) as error:
-            events.put((self, "closed", str(error) or type(error).__name__))
+                except (PiHostKeyMismatch, paramiko.BadHostKeyException, ValueError) as error:
+                    events.put((self, "closed", str(error) or type(error).__name__))
+                    return
+                except (OSError, EOFError, paramiko.SSHException) as error:
+                    if self.stop.is_set():
+                        return
+                    message = str(error) or type(error).__name__
+                    events.put((self, "reconnecting", f"Pi unavailable: {message}. Retrying in {retry_delay} s…"))
+                    if self.stop.wait(retry_delay):
+                        return
+                    retry_delay = min(retry_delay * 2, RETRY_MAX)
+        finally:
+            # Keep credentials only for the lifetime of this requested connection.
+            password = None
 
     def send(self, client, message, *, sampled_at=None):
         stdin, stdout, stderr = client.exec_command(RECEIVER, timeout=SSH_TIMEOUT)

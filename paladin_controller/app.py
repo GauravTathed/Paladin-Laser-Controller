@@ -12,8 +12,10 @@ import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any, Callable
 
+from . import __version__
 from .commands import CommandSpec, command_risk, search_commands
 from .door_sign import DoorSign, PI_HOST, verified_shutter
+from .idle_shutdown import ClosedShutterTimer
 from .protocol import ParsedResponse, ProtocolError, normalize_command, parse_fault_history, status_name
 from .sbr import SBR_CONDITIONS, SbrSnapshot, parse_sbr_all
 from .simulator import SimulatorTransport
@@ -55,6 +57,8 @@ class DeviceSession:
 
     def __init__(self, report_shutter: Callable[[str], None] = lambda _reading: None):
         self.report_shutter = report_shutter
+        self.idle_shutdown = ClosedShutterTimer()
+        self.automation_events: queue.Queue[tuple[str, str]] = queue.Queue()
         self._queue: queue.PriorityQueue[_WorkItem] = queue.PriorityQueue()
         self._results: queue.Queue[tuple[ResultCallback, Any | None, Exception | None]] = queue.Queue()
         self._counter = itertools.count()
@@ -76,6 +80,7 @@ class DeviceSession:
         self.report_shutter(prefix + reading)
 
     def connect(self, port: str, baud: int, callback: ResultCallback) -> None:
+        self.idle_shutdown.reset()
         self._generation += 1
         generation = self._generation
 
@@ -102,6 +107,7 @@ class DeviceSession:
         self._submit(action, callback, -50)
 
     def disconnect(self, callback: ResultCallback | None = None) -> None:
+        self.idle_shutdown.reset()
         self._generation += 1
 
         def action() -> str:
@@ -115,28 +121,89 @@ class DeviceSession:
 
     def send(self, command: str, callback: ResultCallback, priority: int = 5) -> None:
         generation = self._generation
+        # Cancel a pending automatic shutdown as soon as an operator requests a write.
+        is_write = not command.startswith("?")
+        if is_write:
+            self.idle_shutdown.reset()
 
         def action() -> ParsedResponse:
             if generation != self._generation or not self._transport:
                 raise RuntimeError("Not connected")
             physical = isinstance(self._transport, SerialTransport)
             shutter_query = command.upper() == "?S"
+            if is_write:
+                self.idle_shutdown.reset()
             if physical and command.upper() in ("S=0", "S=1", "L=0", "L=1", "RESET", "GOON", "~"):
                 self._report_shutter("unknown")
             try:
                 response = self._transport.send(command)
             except Exception:
+                self.idle_shutdown.reset()
                 if shutter_query:
                     self._report_shutter("unknown")
                 raise
-            if shutter_query and generation == self._generation:
-                self._report_shutter(verified_shutter(response))
+            if generation == self._generation:
+                self._observe_response(command, response)
+                if shutter_query:
+                    self._check_idle_shutdown(generation)
             return response
 
         self._submit(action, callback, priority)
 
+    def _observe_response(self, command: str, response: ParsedResponse) -> None:
+        if command.upper() == "?S":
+            reading = verified_shutter(response)
+            self.idle_shutdown.observe_shutter(reading)
+            self._report_shutter(reading)
+        elif command.upper() == "?L":
+            value = verified_shutter(response)
+            self.idle_shutdown.observe_laser({"closed": False, "open": True}.get(value))
+
+    def _check_idle_shutdown(self, generation: int) -> None:
+        """Verify and stop on this worker, without interleaving queued serial writes."""
+        ticket = self.idle_shutdown.claim()
+        if ticket is None:
+            return
+        transport = self._transport
+
+        def still_current():
+            return (generation == self._generation and transport is self._transport
+                    and transport is not None and transport.is_open
+                    and self.idle_shutdown.can_shutdown(ticket))
+
+        try:
+            # Fresh hardware queries are mandatory even if the latest poll was closed.
+            for command in ("?L", "?S"):
+                if not still_current():
+                    return
+                response = transport.send(command)
+                self._observe_response(command, response)
+                if not still_current():
+                    return
+            for command in ("S=0", "L=0"):
+                if not still_current():
+                    return
+                self._report_shutter("unknown")
+                response = transport.send(command)
+                if (not response.ok or not response.raw.strip().endswith(";")
+                        or response.value.strip() != "0"):
+                    raise RuntimeError(f"{command} was not acknowledged: {response.raw}")
+            response = transport.send("?L")
+            self._observe_response("?L", response)
+            if verified_shutter(response) != "closed":
+                raise RuntimeError("The laser did not confirm OFF after L=0.")
+            self.idle_shutdown.finish("Laser switched OFF after 15 minutes with shutter closed")
+            self.automation_events.put(("AUTO OFF", "Confirmed laser OFF after 15 minutes with shutter closed (S=0, then L=0)."))
+        except Exception as error:
+            # One attempt per episode; an uncertain command must not be replayed.
+            self._report_shutter("unknown")
+            message = f"Automatic shutdown failed: {error}. Check the controller; toggle auto-off to rearm."
+            self.idle_shutdown.finish(message)
+            self.automation_events.put(("AUTO OFF ERROR", message))
+
     def send_and_close(self, command: str, callback: ResultCallback, priority: int = 5) -> None:
         """Send one command, then close the same transport before any queued work."""
+        self.idle_shutdown.reset()
         self._generation += 1
         generation = self._generation
 
@@ -154,6 +221,7 @@ class DeviceSession:
 
     def reconnect(self, callback: ResultCallback) -> None:
         """Reopen the existing transport and restore default response mode."""
+        self.idle_shutdown.reset()
         self._generation += 1
         generation = self._generation
 
@@ -175,6 +243,7 @@ class DeviceSession:
         self._submit(action, callback, -50)
 
     def shutdown(self) -> None:
+        self.idle_shutdown.reset()
         done = threading.Event()
         self._generation += 1
 
@@ -223,7 +292,7 @@ class PaladinApp:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Paladin Laser Controller")
+        self.root.title(f"Paladin Laser Controller v{__version__}")
         self.root.geometry("1180x790")
         self.root.minsize(1020, 700)
         self.root.configure(bg=COLORS["page"])
@@ -477,6 +546,20 @@ class PaladinApp:
             text="Safe stop always requests shutter close before L=0.",
             bg=COLORS["panel"], fg=COLORS["muted"], font=("Segoe UI", 8), wraplength=270, justify="left",
         ).pack(anchor="w", pady=(14, 0))
+        self.auto_off_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            laser_panel, text="Auto-off after shutter closed for 15 min",
+            variable=self.auto_off_var, command=self._auto_off_changed,
+            bg=COLORS["panel"], fg=COLORS["text"], selectcolor=COLORS["panel_2"],
+            activebackground=COLORS["panel"], activeforeground=COLORS["text"],
+            font=("Segoe UI", 9), anchor="w", wraplength=280,
+        ).pack(fill="x", pady=(14, 0))
+        self.auto_off_label = tk.Label(
+            laser_panel, text=self.session.idle_shutdown.description(),
+            bg=COLORS["panel"], fg=COLORS["muted"], font=("Segoe UI", 9),
+            wraplength=280, justify="left", anchor="w",
+        )
+        self.auto_off_label.pack(fill="x", pady=(6, 0))
 
         shutter_panel = self._panel(controls)
         shutter_panel.grid(row=0, column=1, sticky="nsew", padx=7)
@@ -741,11 +824,28 @@ class PaladinApp:
             if kind == "connected":
                 self.door_link_button.configure(text="Disconnect Pi")
                 self.door_link_label.configure(text=message, fg=COLORS["green"])
+            elif kind == "reconnecting":
+                self.door_link_button.configure(text="Disconnect Pi")
+                self.door_link_label.configure(text=message, fg=COLORS["amber"])
             else:
                 self._show_door_disconnected(message, color=COLORS["amber"])
             self._log("DOOR", message)
             result = self.door_sign.status()
+        self.auto_off_label.configure(text=self.session.idle_shutdown.description())
+        while True:
+            try:
+                kind, message = self.session.automation_events.get_nowait()
+            except queue.Empty:
+                break
+            self._log(kind, message)
+            if self.connected:
+                self._schedule_poll(100)
         self._session_after = self.root.after(30, self._drain_session_callbacks)
+
+    def _auto_off_changed(self) -> None:
+        enabled = self.auto_off_var.get()
+        self.session.idle_shutdown.set_enabled(enabled)
+        self._log("AUTO OFF", "Enabled: new 15-minute closed-shutter timer." if enabled else "Disabled by operator.")
 
     def _show_door_disconnected(self, message, *, color):
         for entry in self.door_entries:

@@ -1,4 +1,4 @@
-# Paladin Laser Controller v1.2.0
+# Paladin Laser Controller v1.3.0
 
 A desktop controller for the Coherent Paladin Scan modelocked laser system. It turns the Rev. AA manual's RS-232 command set into a monitored dashboard, guarded laser/shutter controls, guided diagnostics, a searchable command reference, and a raw terminal for unusual cases.
 
@@ -39,6 +39,14 @@ The app adds workflow guards but cannot prove that the optical area is safe:
 - SBR reads are sequential and a refresh stops on its first error. After any shift response, including undocumented status `73`, the app closes RS-232, invalidates queued polling, waits 10 seconds, reopens the same connection, and performs one read-only verification refresh. The shift command is never automatically retried.
 - The documented shift protocol cannot assign the factory/unused `GOOD` state. It can mark the previous spot only `USED` (normal and reusable while below its lifetime) or `BAD`; the UI states this explicitly.
 - Closing the program does not switch the laser off. If the last known shutter state is open, the app warns before exit.
+
+## Automatic shutdown after 15 minutes
+
+**Auto-off after shutter closed for 15 min** is enabled on the Dashboard. A countdown appears while the controller confirms laser diodes ON and shutter CLOSED. After 15 continuous minutes, the app re-reads both states, requests `S=0` then `L=0`, and checks that the diodes report OFF. It never automatically restarts the laser.
+
+Opening the shutter, losing serial readings, disconnecting, or issuing a manual write resets the timer. Missing readings do not count toward the 15 minutes. The countdown starts fresh on every controller connection and whenever you re-enable the checkbox. The option also works in the simulator, using its separate simulated readings.
+
+The app must remain running and connected to the laser for automatic shutdown to work. Pi connectivity is independent: a Pi timeout does not stop or trigger this timer. A rejected or uncertain shutdown is shown in the countdown area and Terminal; it is not automatically repeated in the same observed closed-shutter interval. Check the controller and toggle the checkbox to rearm after resolving an error.
 
 ## Controller connection
 
@@ -97,7 +105,9 @@ All commands are serialized in one worker thread so the UI stays responsive and 
 
 ## QuDit Lab door display
 
-Use [QuDit Lab door display v1.2.0](https://github.com/GauravTathed/DoorSignGUI/releases/tag/qudit-door-v1.2.0) or later on the Pi. In Paladin, enter `welcome-pi.local` or the Pi's IP address, SSH port `22`, and the Pi account username and password. Click **Connect to Pi**. The app verifies the Pi's host key before signing in. The password is cleared from the form and you enter it again when starting a new connection.
+Use [QuDit Lab door display v1.2.0](https://github.com/GauravTathed/DoorSignGUI/releases/tag/qudit-door-v1.2.0) or later on the Pi. In Paladin, enter `welcome-pi.local` or the Pi's IP address, SSH port `22`, and the Pi account username and password. Click **Connect to Pi**. The app verifies the Pi's host key before signing in. The password is cleared from the form and held only in memory for that connection, including background retries. Enter it again after an explicit disconnect or app restart.
+
+If the Pi times out, reboots, or drops off the network, the app reconnects in the background with retry delays from 2 to 30 seconds. The status line shows the retries; **Disconnect Pi** cancels them. After reconnecting, only fresh shutter readings are forwarded. Wrong credentials or a changed host key require operator correction. No extra setup or keys are needed for this reconnection.
 
 The Pi and COM port connections have separate controls. The app publishes confirmed `?S` responses while both are connected. The door switches to automatic status on the first valid hardware reading, shows **DANGER** when the shutter is open, and shows **UNKNOWN** when readings expire.
 
